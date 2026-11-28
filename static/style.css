@@ -249,3 +249,25 @@ body {
 
 .foot { padding: 18px 0 40px; color: var(--muted); font-size: 12.5px; }
 .foot code { background: #e8edf7; padding: 1px 6px; border-radius: 6px; }
+
+/* ---------- 后台结算任务 ---------- */
+.job-card { border-left: 4px solid var(--primary); }
+.job-summary { font-size: 13px; color: var(--muted); }
+.job-summary b { color: var(--primary); font-size: 15px; }
+.job-tip { margin: 0 0 10px; }
+.job-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; }
+.job { border: 1px solid var(--line); border-radius: 11px; padding: 10px 13px; background: #fbfcfe; }
+.job-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.job-queued { border-color: #c9d6f2; background: #f5f8ff; }
+.job-computing { border-color: #b9cdf6; background: #eef4ff; }
+.job-computing .badge-computing {
+  background: #e8efff; color: var(--primary);
+  animation: pulse 1.6s infinite;
+}
+.badge-queued { background: #eef1f6; color: #42506b; }
+.badge-computing { background: #e8efff; color: var(--primary); }
+.job-failed { border-color: #efb0b0; background: var(--danger-bg); }
+.job-cancelled { opacity: .8; }
+.job-err { margin: 7px 0 0; font-size: 13px; color: #932424; }
+.job .rounds { margin-top: 8px; }
+.job .no-trip { margin-top: 6px; }

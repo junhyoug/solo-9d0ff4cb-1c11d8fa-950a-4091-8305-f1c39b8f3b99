@@ -41,6 +41,61 @@
     {% endif %}
   {% endwith %}
 
+  <!-- 分合闸结算任务：计算在后台串行进行，本卡片让任意窗口都能看到排队/计算/失败 -->
+  {% if v.jobs.recent %}
+  <section class="card job-card" id="job-card"
+           data-active="{{ v.jobs.active }}" data-poll="{{ url_for('api_state') }}">
+    <div class="card-h">
+      <h2>分合闸结算任务（连锁跳闸后台计算）</h2>
+      <span class="job-summary">
+        排队 <b>{{ v.jobs.queued }}</b> · 计算中 <b>{{ v.jobs.computing }}</b>
+      </span>
+    </div>
+    <p class="tiny job-tip">
+      计算期间可继续刷新本页、上报副本就绪；首页支路、副本与记录始终取自最近一次成功结算的已生效状态。
+    </p>
+    <ul class="job-list">
+      {% for j in v.jobs.recent %}
+      <li class="job job-{{ j.status }}">
+        <div class="job-head">
+          <span class="op-seq">#{{ j.id }}</span>
+          <span class="op-time">{{ j.at }}</span>
+          <span class="badge badge-kind">
+            {% if j.kind == 'disconnect' %}人工断开
+            {% elif j.kind == 'close' %}手动合闸
+            {% else %}并列合闸{% endif %}
+          </span>
+          <span class="op-targets">{{ j.targets | join('、') }}</span>
+          {% if j.status == 'queued' %}<span class="badge badge-queued">排队中</span>
+          {% elif j.status == 'computing' %}<span class="badge badge-computing">连锁跳闸计算中…</span>
+          {% elif j.status == 'settled' %}<span class="badge badge-accept">已结算生效</span>
+          {% elif j.status == 'failed' %}<span class="badge badge-reject">计算失败 · 状态未变</span>
+          {% else %}<span class="badge badge-manual">已作废（复位）</span>{% endif %}
+        </div>
+        {% if j.status == 'failed' %}
+          <p class="job-err">这笔分合闸计算失败：{{ j.error }} 支路与跳闸记录保持原样，期间接受的就绪上报仍有效，可重新操作。</p>
+        {% elif j.status == 'cancelled' %}
+          <p class="job-err">{{ j.error }}</p>
+        {% elif j.operation and j.operation.rounds %}
+          <div class="rounds">
+            {% for r in j.operation.rounds %}
+            <div class="round">
+              <span class="round-tag">第 {{ r.index }} 轮 · 同时跳闸</span>
+              {% for t in r.tripped %}
+                <span class="chip-trip">{{ t.branch }} <em>{{ t.load_w }}W &gt; 上限 {{ t.capacity_w }}W</em></span>
+              {% endfor %}
+            </div>
+            {% endfor %}
+          </div>
+        {% elif j.status == 'settled' %}
+          <div class="no-trip">本次结算未产生超载跳闸，已生效。</div>
+        {% endif %}
+      </li>
+      {% endfor %}
+    </ul>
+  </section>
+  {% endif %}
+
   <!-- 集群可用性总览 -->
   <section class="cluster-banner {{ 'is-up' if v.cluster.available else 'is-down' }}">
     <div class="cluster-light" aria-hidden="true"></div>
@@ -285,6 +340,7 @@
 
   <footer class="foot">
     <p>JSON API：<code>GET /api/state</code> · <code>POST /api/branches/&lt;id&gt;/disconnect|close</code>
+       （受理返回 202 与作业 id）· <code>GET /api/jobs/&lt;id&gt;</code>
        · <code>POST /api/branches/close-many</code> · <code>POST /api/replicas/&lt;id&gt;/ready</code>
        · <code>POST /api/reset</code></p>
   </footer>

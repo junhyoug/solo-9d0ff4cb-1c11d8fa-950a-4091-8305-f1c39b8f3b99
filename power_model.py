@@ -14,8 +14,8 @@
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass
-from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from dataclasses import dataclass, field
+from typing import Dict, FrozenSet, Iterable, List, Optional, Sequence, Set, Tuple
 
 REQUIRED_READY = 2
 HISTORY_LIMIT = 30
@@ -108,6 +108,64 @@ def run_cascade(
             closed.discard(b)
 
 
+@dataclass(frozen=True)
+class SettlementPlan:
+    """一笔分合闸的“起算依据”，从最近一次成功结算后的已生效状态快照生成。
+
+    可以在不持有状态锁的情况下交给 execute_settlement 做纯计算。
+    """
+
+    kind: str
+    ids: Tuple[str, ...]
+    closed_before: FrozenSet[str]
+    powered_before: Dict[str, bool]
+
+
+@dataclass
+class SettlementOutcome:
+    """锁外计算的完整结果，等待 commit_settlement 在锁内一次性应用。"""
+
+    plan: SettlementPlan
+    closed: Set[str]
+    rounds: List[dict]
+    loads: Dict[str, float]
+    powered: Dict[str, bool]
+    tripped_now: Set[str] = field(default_factory=set)
+
+
+def execute_settlement(
+    drill: "Drill", plan: SettlementPlan
+) -> SettlementOutcome:
+    """纯函数式结算：依据 plan 的快照计算连锁跳闸，不修改 drill 的任何状态。
+
+    慢计算 / 故障注入都应作用在这一步，保证计算失败时已生效状态原样不动。
+    """
+    closed = set(plan.closed_before)
+    if plan.kind == "disconnect":
+        for bid in plan.ids:
+            closed.discard(bid)
+    else:  # close / close_many：人工合闸，先清除跳闸标记再重算
+        for bid in plan.ids:
+            closed.add(bid)
+
+    result = run_cascade(
+        drill.server_power_w,
+        drill.server_feeds,
+        drill.capacities,
+        drill.branch_order,
+        closed,
+    )
+    tripped_now = {t["branch"] for r in result.rounds for t in r["tripped"]}
+    return SettlementOutcome(
+        plan=plan,
+        closed=result.closed,
+        rounds=result.rounds,
+        loads=result.loads,
+        powered=result.powered,
+        tripped_now=tripped_now,
+    )
+
+
 class Drill:
     """一次演练的全部可变状态；路由层用锁保护。"""
 
@@ -178,7 +236,7 @@ class Drill:
             "powered_servers": powered,
         }
 
-    # ---------- 支路操作 ----------
+    # ---------- 支路操作（同步封装；异步服务走 plan/execute/commit 三步） ----------
 
     def disconnect(self, branch_id: str) -> dict:
         return self._apply("disconnect", [branch_id])
@@ -192,48 +250,56 @@ class Drill:
         return self._apply("close_many", ids)
 
     def _apply(self, kind: str, ids: Sequence[str]) -> dict:
+        plan = self.plan_settlement(kind, ids)
+        outcome = execute_settlement(self, plan)
+        return self.commit_settlement(outcome)
+
+    def plan_settlement(self, kind: str, ids: Sequence[str]) -> SettlementPlan:
+        """在状态锁内调用：校验目标并对当前已生效状态拍快照。"""
         unknown = [b for b in ids if b not in self.branch_cfg]
         if unknown:
             raise KeyError(f"未知支路: {unknown}")
-
         _, powered_before = self.current_loads()
-
-        if kind == "disconnect":
-            for bid in ids:
-                if bid in self.closed:
-                    self.closed.discard(bid)
-                    self.open_reason[bid] = "manual"
-        else:  # close / close_many：人工合闸，清除跳闸标记
-            for bid in ids:
-                self.closed.add(bid)
-                self.open_reason[bid] = None
-
-        result = run_cascade(
-            self.server_power_w,
-            self.server_feeds,
-            self.capacities,
-            self.branch_order,
-            self.closed,
+        return SettlementPlan(
+            kind=kind,
+            ids=tuple(ids),
+            closed_before=frozenset(self.closed),
+            powered_before=dict(powered_before),
         )
 
-        # 同步跳闸标记
-        tripped_now = {t["branch"] for r in result.rounds for t in r["tripped"]}
-        self.closed = result.closed
+    def commit_settlement(self, outcome: SettlementOutcome) -> dict:
+        """在状态锁内调用：把一笔成功计算的结果原子地应用到已生效状态。
+
+        计算期间通过 confirm_ready 接受的就绪上报：
+        * 副本结算后仍有电 -> 保留（ready/ready_boot_no 不动）；
+        * 副本结算后掉电   -> 清除就绪。
+        计算失败的作业不会走到这里，因此支路与跳闸记录保持原样。
+        """
+        plan = outcome.plan
+        ids = list(plan.ids)
+
+        # 同步合闸集合与跳闸/人工断开标记
+        self.closed = set(outcome.closed)
+        manual_targets = set(plan.ids) if plan.kind == "disconnect" else set()
         for bid in self.branch_order:
             if bid in self.closed:
                 self.open_reason[bid] = None
-            elif bid in tripped_now:
+            elif bid in outcome.tripped_now:
                 self.open_reason[bid] = "trip"
+            elif bid in manual_targets:
+                # 本次人工断开且未在连锁中跳闸的支路
+                self.open_reason[bid] = "manual"
             # 其余保持原有 manual/trip 原因
 
-        # 掉电 / 复电与启动编号
+        # 掉电 / 复电与启动编号（以快照时的供电状态为基准对比）
         power_events: List[dict] = []
         for sid in self.server_order:
-            was = powered_before.get(sid, True)
-            now = result.powered.get(sid, False)
+            was = plan.powered_before.get(sid, True)
+            now = outcome.powered.get(sid, False)
             st = self.servers[sid]
             if was and not now:
                 st["powered"] = False
+                # 掉电必然清除就绪；计算期间不可能对掉电副本成功上报
                 st["ready"] = False
                 st["ready_boot_no"] = None
                 power_events.append(
@@ -253,16 +319,17 @@ class Drill:
                 )
             elif now:
                 st["powered"] = True
+                # 持续有电：计算期间确认的就绪原样保留，无需改动。
 
         self._op_seq += 1
         op = {
             "seq": self._op_seq,
             "at": _now(),
-            "kind": kind,
-            "targets": list(ids),
-            "rounds": result.rounds,
+            "kind": plan.kind,
+            "targets": ids,
+            "rounds": outcome.rounds,
             "power_events": power_events,
-            "had_trip": bool(result.rounds),
+            "had_trip": bool(outcome.rounds),
         }
         self.operations.insert(0, op)
         del self.operations[HISTORY_LIMIT:]
